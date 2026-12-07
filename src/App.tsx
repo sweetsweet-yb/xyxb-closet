@@ -7,7 +7,27 @@ type View = 'all' | 'favorites' | 'places'
 const localKey = 'snowbao-closet-v1'
 const blank = (): ClosetItem => ({ id: crypto.randomUUID(), name: '', itemType: '衣物', category: '上衣', color: '', season: [], note: '', favorite: false, locationId: '', photos: [], createdAt: new Date().toISOString().slice(0, 10) })
 const readLocal = () => { try { const value = localStorage.getItem(localKey); if (!value) return { garments: starterItems, places: starterPlaces }; const parsed = JSON.parse(value) as { garments: Partial<ClosetItem>[]; places: Place[] }; return { ...parsed, garments: parsed.garments.map(item => ({ ...item, itemType: item.itemType ?? '衣物', category: item.category === ('其他' as Category) ? '其他衣物' : item.category ?? '上衣', color: item.color ?? '', season: item.season ?? [], photos: item.photos ?? [], note: item.note ?? '', favorite: item.favorite ?? false, locationId: item.locationId ?? '' })) as ClosetItem[] } } catch { return { garments: starterItems, places: starterPlaces } } }
-const photoData = (file: File) => new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(file) })
+const photoData = async (file: File) => {
+  let uploadFile = file
+  try {
+    const bitmap = await createImageBitmap(file)
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    const context = canvas.getContext('2d')
+    if (context) {
+      context.fillStyle = '#fff'
+      context.fillRect(0, 0, canvas.width, canvas.height)
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+      const compressed = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.76))
+      if (compressed && compressed.size < uploadFile.size) uploadFile = new File([compressed], `${file.name.replace(/\.[^.]+$/, '')}.jpg`, { type: 'image/jpeg' })
+    }
+    bitmap.close()
+  } catch { /* Keep the original if this browser cannot decode the image format. */ }
+  return new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(uploadFile) })
+}
+const photoBytes = (url: string) => Math.max(0, Math.floor((url.length - url.indexOf(',') - 1) * 0.75))
 
 export default function App() {
   const [data, setData] = useState(() => cloudMode ? { garments: [] as ClosetItem[], places: [] as Place[] } : readLocal())
@@ -43,7 +63,7 @@ export default function App() {
     })()
     return () => { active = false }
   }, [])
-  useEffect(() => { if (!cloudMode) localStorage.setItem(localKey, JSON.stringify(data)) }, [data])
+  useEffect(() => { if (!cloudMode) { try { localStorage.setItem(localKey, JSON.stringify(data)) } catch { setNotice('浏览器空间快满了，请移除部分旧照片后再保存。') } } }, [data])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 4200); return () => clearTimeout(timer) }, [notice])
   useEffect(() => { if (!addingPlace) setPlaceParent('') }, [addingPlace])
 
@@ -80,7 +100,7 @@ export default function App() {
   const submitAuth = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); if (!supabase) return; setAuthBusy(true); try { if (authMode === 'signup') { const { data, error } = await supabase.auth.signUp({ email: authEmail.trim(), password: authPassword }); if (error) throw error; if (!data.session) { setNotice('注册成功！请先到邮箱确认，再回来登录。'); setAuthMode('signin'); return } setUserEmail(data.user?.email ?? authEmail); const remote = await loadData(); if (remote) setData(remote) } else { const { data, error } = await supabase.auth.signInWithPassword({ email: authEmail.trim(), password: authPassword }); if (error) throw error; setUserEmail(data.user.email ?? authEmail); const remote = await loadData(); if (remote) setData(remote) } } catch (error) { setNotice(error instanceof Error ? error.message : '登录失败，请稍后再试') } finally { setAuthBusy(false) } }
   const itemForm = (item: ClosetItem) => <form className="item-form" onSubmit={saveItem}>
     <div className="modal-head"><div><span className="eyebrow">CLOSET COLLECTION</span><h2>{data.garments.some(row => row.id === item.id) ? '编辑物品' : '添加新物品'}</h2></div><button className="icon-btn" type="button" onClick={() => setEditor(null)} aria-label="关闭"><X size={19} /></button></div>
-    <label className="upload-box">{item.photos.length ? <div className="preview-strip">{item.photos.map((photo, index) => <div className="preview-thumb" key={`${photo.slice(0, 16)}-${index}`}><img src={photo} alt="物品照片" /><button type="button" onClick={event => { event.preventDefault(); setEditor({ ...item, photos: item.photos.filter((_, i) => i !== index) }) }}>×</button></div>)}<span className="add-thumb"><ImagePlus size={20} />再添加</span></div> : <><span className="upload-icon"><ImagePlus size={22} /></span><span>添加物品照片</span><small>可一次选择多张照片</small></>}<input type="file" accept="image/*" multiple onChange={async event => { const files = Array.from(event.target.files ?? []).slice(0, 8 - item.photos.length); const tooLarge = files.some(file => file.size > 8 * 1024 * 1024); if (tooLarge) setNotice('单张照片不能超过 8 MB'); const accepted = files.filter(file => file.size <= 8 * 1024 * 1024); try { setEditor({ ...item, photos: [...item.photos, ...await Promise.all(accepted.map(photoData))] }) } catch { setNotice('读取照片失败') }; event.target.value = '' }} /></label>
+    <label className="upload-box">{item.photos.length ? <div className="preview-strip">{item.photos.map((photo, index) => <div className="preview-thumb" key={`${photo.slice(0, 16)}-${index}`}><img src={photo} alt="物品照片" /><button type="button" onClick={event => { event.preventDefault(); setEditor({ ...item, photos: item.photos.filter((_, i) => i !== index) }) }}>×</button></div>)}<span className="add-thumb"><ImagePlus size={20} />再添加</span></div> : <><span className="upload-icon"><ImagePlus size={22} /></span><span>添加物品照片</span><small>可一次选择多张照片</small></>}<input type="file" accept="image/*" multiple onChange={async event => { const files = Array.from(event.target.files ?? []).slice(0, 8 - item.photos.length); const tooLarge = files.some(file => file.size > 8 * 1024 * 1024); if (tooLarge) setNotice('单张照片不能超过 8 MB'); const accepted = files.filter(file => file.size <= 8 * 1024 * 1024); try { const photos = await Promise.all(accepted.map(photoData)); const projected = data.garments.filter(row => row.id !== item.id).reduce((sum, row) => sum + row.photos.reduce((sub, photo) => sub + photoBytes(photo), 0), 0) + item.photos.reduce((sum, photo) => sum + photoBytes(photo), 0) + photos.reduce((sum, photo) => sum + photoBytes(photo), 0); if (!cloudMode && projected > 1_100_000) setNotice('本地模式的照片空间有限；删几张旧照片，或先连接 Supabase 云端再上传。'); else setEditor({ ...item, photos: [...item.photos, ...photos] }) } catch { setNotice('读取照片失败，请换一张图片再试。') }; event.target.value = '' }} /></label>
     <div className="form-grid"><label className="field wide">物品名称<input required autoFocus placeholder={item.itemType === '衣物' ? '例如：奶油色针织开衫' : '例如：雪松香氛沐浴露'} value={item.name} onChange={event => setEditor({ ...item, name: event.target.value })} /></label>
       <label className="field">物品类型<select value={item.itemType} onChange={event => { const itemType = event.target.value as ItemType; setEditor({ ...item, itemType, category: itemType === '衣物' ? '上衣' : '洗护用品', color: '', season: [] }) }}><option>衣物</option><option>日用品</option></select></label>
       <label className="field">类别<select value={item.category} onChange={event => setEditor({ ...item, category: event.target.value as Category })}>{(item.itemType === '衣物' ? clothingCategories : dailyCategories).map(value => <option key={value}>{value}</option>)}</select></label>
