@@ -6,7 +6,16 @@ import { cloudMode, loadData, removeGarment, removePlace, saveGarment, savePlace
 type View = 'all' | 'favorites' | 'places'
 const localKey = 'snowbao-closet-v1'
 const blank = (): ClosetItem => ({ id: crypto.randomUUID(), name: '', itemType: '衣物', category: '上衣', color: '', season: [], note: '', favorite: false, locationId: '', photos: [], createdAt: new Date().toISOString().slice(0, 10) })
-const readLocal = () => { try { const value = localStorage.getItem(localKey); if (!value) return { garments: starterItems, places: starterPlaces }; const parsed = JSON.parse(value) as { garments: Partial<ClosetItem>[]; places: Place[] }; return { ...parsed, garments: parsed.garments.map(item => ({ ...item, itemType: item.itemType ?? '衣物', category: item.category === ('其他' as Category) ? '其他衣物' : item.category ?? '上衣', color: item.color ?? '', season: item.season ?? [], photos: item.photos ?? [], note: item.note ?? '', favorite: item.favorite ?? false, locationId: item.locationId ?? '' })) as ClosetItem[] } } catch { return { garments: starterItems, places: starterPlaces } } }
+const normalizeLocal = (parsed: { garments?: Partial<ClosetItem>[]; places?: Place[] }) => ({ places: parsed.places ?? starterPlaces, garments: (parsed.garments ?? []).map(item => ({ ...item, itemType: item.itemType ?? '衣物', category: item.category === ('其他' as Category) ? '其他衣物' : item.category ?? '上衣', color: item.color ?? '', season: item.season ?? [], photos: item.photos ?? [], note: item.note ?? '', favorite: item.favorite ?? false, locationId: item.locationId ?? '' })) as ClosetItem[] })
+const readSavedLocal = () => { try { const value = localStorage.getItem(localKey); return value ? normalizeLocal(JSON.parse(value) as { garments?: Partial<ClosetItem>[]; places?: Place[] }) : null } catch { return null } }
+const readLocal = () => readSavedLocal() ?? { garments: starterItems, places: starterPlaces }
+const mappedId = (map: Record<string, string>, storageKey: string, legacyId: string) => {
+  const key = `${storageKey}:${legacyId}`
+  if (map[key]) return map[key]
+  map[key] = crypto.randomUUID()
+  localStorage.setItem(storageKey, JSON.stringify(map))
+  return map[key]
+}
 const photoData = async (file: File) => {
   let uploadFile = file
   try {
@@ -52,6 +61,10 @@ export default function App() {
   const [authEmail, setAuthEmail] = useState('')
   const [authPassword, setAuthPassword] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
+  const [localLegacy, setLocalLegacy] = useState<{ garments: ClosetItem[]; places: Place[] } | null>(null)
+  const [migrationDismissed, setMigrationDismissed] = useState(false)
+  const [migrationBusy, setMigrationBusy] = useState(false)
+  const [migrationProgress, setMigrationProgress] = useState('')
   const [notice, setNotice] = useState('')
   const [mobileMenu, setMobileMenu] = useState(false)
 
@@ -66,6 +79,17 @@ export default function App() {
   }, [])
   useEffect(() => { if (!cloudMode) { try { localStorage.setItem(localKey, JSON.stringify(data)) } catch { setNotice('浏览器空间快满了，请移除部分旧照片后再保存。') } } }, [data])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 4200); return () => clearTimeout(timer) }, [notice])
+  useEffect(() => {
+    if (!userEmail || !supabase) return
+    let active = true
+    void supabase.auth.getUser().then(({ data: { user } }) => {
+      if (!active || !user) return
+      const saved = readSavedLocal()
+      const alreadyMigrated = localStorage.getItem(`${localKey}-migrated-${user.id}`) === 'true'
+      setLocalLegacy(!alreadyMigrated && saved && (saved.garments.length > 0 || saved.places.length > 0) ? saved : null)
+    })
+    return () => { active = false }
+  }, [userEmail])
   useEffect(() => { if (!addingPlace) setPlaceParent('') }, [addingPlace])
   useEffect(() => { if (!mobileMenu) return; const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setMobileMenu(false) }; window.addEventListener('keydown', closeOnEscape); return () => window.removeEventListener('keydown', closeOnEscape) }, [mobileMenu])
 
@@ -109,6 +133,62 @@ export default function App() {
       setData(current => ({ ...current, places: current.places.filter(item => !subtreeIds.has(item.id)) }))
       setNotice(descendants.length ? '空收纳位置组已删除' : '收纳位置已删除')
     } catch (error) { setNotice(`删除失败：${error instanceof Error ? error.message : ''}`) }
+  }
+
+  const downloadLocalBackup = () => {
+    if (!localLegacy) return
+    const backup = { app: 'Snowbao Closet', formatVersion: 1, savedAt: new Date().toISOString(), ...localLegacy }
+    const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = `snowbao-closet-backup-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+    setNotice('本机备份已下载；原数据仍留在手机里。')
+  }
+
+  const importLocalToCloud = async () => {
+    if (!localLegacy || !supabase) return
+    setMigrationBusy(true)
+    try {
+      const { data: { user }, error } = await supabase.auth.getUser()
+      if (error) throw error
+      if (!user) throw new Error('登录状态已过期，请重新登录。')
+      const storageKey = `${localKey}-cloud-ids-${user.id}`
+      const idMap = JSON.parse(localStorage.getItem(storageKey) ?? '{}') as Record<string, string>
+      const placeIds = new Map(localLegacy.places.map(place => [place.id, mappedId(idMap, storageKey, `place:${place.id}`)]))
+      const depth = (place: Place): number => { let value = 0; let parentId = place.parentId; while (parentId) { value++; parentId = localLegacy.places.find(row => row.id === parentId)?.parentId ?? null } return value }
+      const places = [...localLegacy.places].sort((a, b) => depth(a) - depth(b))
+      for (let index = 0; index < places.length; index++) {
+        const place = places[index]
+        await savePlace({ ...place, id: placeIds.get(place.id)!, parentId: place.parentId ? placeIds.get(place.parentId) ?? null : null })
+        setMigrationProgress(`正在同步收纳位置 ${index + 1}/${places.length}…`)
+      }
+      const remote = await loadData()
+      for (let index = 0; index < localLegacy.garments.length; index++) {
+        const item = localLegacy.garments[index]
+        const id = mappedId(idMap, storageKey, `item:${item.id}`)
+        const photos = await Promise.all(item.photos.map(async (photo, photoIndex) => {
+          if (!photo.startsWith('data:')) return photo
+          const blob = await (await fetch(photo)).blob()
+          return photoData(new File([blob], `legacy-photo-${photoIndex}.jpg`, { type: blob.type || 'image/jpeg' }))
+        }))
+        const copy = { ...item, id, locationId: item.locationId ? placeIds.get(item.locationId) ?? '' : '', photos }
+        const existing = remote?.garments.find(row => row.id === id)
+        await saveGarment(copy, existing?.photos ?? [], 'migration')
+        setMigrationProgress(`正在同步物品 ${index + 1}/${localLegacy.garments.length}…`)
+      }
+      const updated = await loadData()
+      if (updated) setData(updated)
+      localStorage.setItem(`${localKey}-migrated-${user.id}`, 'true')
+      setLocalLegacy(null)
+      setMigrationDismissed(true)
+      setMigrationProgress('')
+      setNotice(`同步完成：${localLegacy.garments.length} 件物品和 ${localLegacy.places.length} 个收纳位置。本机原数据仍保留。`)
+    } catch (error) {
+      setMigrationProgress('')
+      setNotice(`导入未完成：${error instanceof Error ? error.message : '请检查网络后重试'}。本机原数据和已下载备份都未删除。`)
+    } finally { setMigrationBusy(false) }
   }
 
   const clearFilters = () => { setQuery(''); setTypeFilter('全部物品'); setCategory('全部类别'); setColor(''); setPlaceFilter(''); setSeasonFilter('') }
@@ -159,6 +239,8 @@ export default function App() {
       </div>
     </main>
 
+    {localLegacy && migrationDismissed && cloudMode && userEmail && <button className="migration-reopen" onClick={() => setMigrationDismissed(false)}>从手机导入旧资料</button>}
+    {localLegacy && !migrationDismissed && cloudMode && userEmail && <div className="overlay"><section className="modal migration-modal"><div className="modal-head"><div><span className="eyebrow">KEEP YOUR LITTLE THINGS SAFE</span><h2>发现这台手机里的旧资料</h2></div></div><p>找到 {localLegacy.garments.length} 件物品和 {localLegacy.places.length} 个收纳位置。先下载一份包含照片的备份，再确认导入到当前登录的 Supabase 账号。</p><p className="migration-note">导入只会复制资料，不会删除手机里的原数据。若中途失败，可以安全重试。</p>{migrationProgress && <div className="migration-progress"><span className="spinner" />{migrationProgress}</div>}<div className="migration-actions"><button className="btn quiet" onClick={() => setMigrationDismissed(true)} disabled={migrationBusy}>稍后再说</button><button className="btn quiet" onClick={downloadLocalBackup} disabled={migrationBusy}>下载手机备份</button><button className="btn primary" onClick={() => void importLocalToCloud()} disabled={migrationBusy}>{migrationBusy ? '正在安全同步…' : '导入到云端'}</button></div></section></div>}
     {notice && <div className="toast"><span>{notice}</span><button onClick={() => setNotice('')}><X size={15} /></button></div>}
     {editor && <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) setEditor(null) }}><div className="modal">{itemForm(editor)}</div></div>}
     {addingPlace && <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) setAddingPlace(false) }}><form className="modal place-form" onSubmit={createPlace}><div className="modal-head"><div><span className="eyebrow">A PLACE FOR EVERYTHING</span><h2>添加收纳位置</h2></div><button className="icon-btn" type="button" onClick={() => setAddingPlace(false)}><X size={19} /></button></div><label className="field">位置名称<input autoFocus required placeholder="例如：换季收纳箱" value={placeName} onChange={event => setPlaceName(event.target.value)} /></label><label className="field">放在哪个衣柜<select value={placeParent} onChange={event => setPlaceParent(event.target.value)}><option value="">作为一个新的衣柜</option>{data.places.filter(place => !place.parentId).map(place => <option key={place.id} value={place.id}>{place.name}</option>)}</select></label>{placeParent && <label className="field">位置类型<select value={placeKind} onChange={event => setPlaceKind(event.target.value as Place['kind'])}><option value="drawer">抽屉</option><option value="shelf">层架</option><option value="box">收纳盒</option></select></label>}<div className="modal-actions"><button type="button" className="btn quiet" onClick={() => setAddingPlace(false)}>取消</button><button className="btn primary" type="submit"><Check size={17} />保存位置</button></div></form></div>}

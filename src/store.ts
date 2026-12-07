@@ -19,7 +19,7 @@ export async function loadData(): Promise<{ garments: ClosetItem[]; places: Plac
   return { garments, places }
 }
 
-export async function saveGarment(garment: ClosetItem, oldPhotoUrls: string[] = []) {
+export async function saveGarment(garment: ClosetItem, oldPhotoUrls: string[] = [], photoNamespace?: string) {
   if (!supabase) return garment
   const paths: string[] = []
   for (let i = 0; i < garment.photos.length; i++) {
@@ -27,7 +27,8 @@ export async function saveGarment(garment: ClosetItem, oldPhotoUrls: string[] = 
     if (photo.startsWith('data:')) {
       const response = await fetch(photo)
       const blob = await response.blob()
-      const path = `${(await supabase.auth.getUser()).data.user!.id}/${garment.id}/${crypto.randomUUID()}.${blob.type.split('/')[1] || 'jpg'}`
+      const filename = photoNamespace ? `${photoNamespace}-${i}` : crypto.randomUUID()
+      const path = `${(await supabase.auth.getUser()).data.user!.id}/${garment.id}/${filename}.${blob.type.split('/')[1] || 'jpg'}`
       const { error } = await supabase.storage.from('closet-photos').upload(path, blob, { contentType: blob.type, upsert: true })
       if (error) throw error
       paths.push(path)
