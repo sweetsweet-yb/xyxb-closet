@@ -28,6 +28,10 @@ npm run dev
 
 只把公开 anon/publishable key 放在浏览器端，并依赖 RLS 隔离用户数据。绝不要放入 `service_role` key 或数据库密码。照片 bucket 是私有的；图片通过限时签名 URL 显示，单张最多 8 MB。衣物与日用品共享收纳位置和收藏功能。
 
+### 从手机本地模式迁移
+
+保留原来使用的手机、浏览器和网站地址，不要清除浏览器网站数据。配置 Supabase 并部署后，在同一手机上登录账号；如果检测到本地资料，页面会显示迁移提示。建议先下载包含照片的 JSON 备份，再手动选择“导入到云端”。导入会复制位置、物品和照片到当前账号，不会清除手机原始资料；失败时可以重试。若稍后再处理，可点页面上的“从手机导入旧资料”。
+
 ## 发布
 
 项目使用标准 Vite 构建，可部署到 Vercel：Framework Preset 选 Vite，Build Command 为 `npm run build`，Output Directory 为 `dist`，并在 Vercel 项目环境变量中设置上面的两个 `VITE_` 值。部署不会由本项目自动触发。需要在 Supabase Auth URL 配置中加入最终网站域名。
